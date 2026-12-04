@@ -1,0 +1,28 @@
+# fast-anything: commit ports/*/src and Cargo.toml (your Rust ports); skip the rest
+target/
+lib/
+bin/
+backup/
+hook/
+children/
+runner.*
+recorder.*
+Describe.java
+*.txt
+job-*.json
+profile.*
+*.pprof
+verify.json
+*.jsonl
+*.meta.json
+*.log
+job-*.R
+startup.R
+bridge.R
+Rprof.out*
+*.rds
+
+# 本地分析缓存：体积大、含本机绝对路径，不进仓库
+go-funcs.json
+state.json
+describe/

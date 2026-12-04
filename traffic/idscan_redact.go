@@ -139,6 +139,11 @@ func identityTruncateAround(s, marker string, max int) string {
 }
 
 func maskIdentitySample(s string) string {
+	// >>> fast-anything: traffic.maskIdentitySample >>>
+	if faR, _, faOK := faFast_traffic_maskidentitysample(s); faOK {
+		return faR
+	}
+	// <<< fast-anything: traffic.maskIdentitySample <<<
 	s = identityHeaderRe.ReplaceAllString(s, `${1}: <redacted>`)
 	s = identityKVRe.ReplaceAllString(s, `${1}=<redacted>`)
 	s = identityJWTRe.ReplaceAllString(s, `<jwt>`)
