@@ -1,20 +1,36 @@
 "use client";
 
 import { useEffect } from "react";
-import { useRouter } from "next/navigation";
 
-// 根路由跳转到主工作台。注意：不能用服务端 redirect()——`next build` 静态导出
-// （NEXT_EXPORT=1）不支持它，redirect 会被丢弃、根路由被导出成 not-found 页
-// （v0.3.87 及之前的实际行为：打开 http://host:8787/ 直接 404）。客户端跳转
-// 在 SSG 下正常导出，hydrate 后立即 replace，不产生历史记录。
+// 根路由跳转到主工作台。
+//
+// 这里刻意不依赖客户端路由（router.replace）：`next build` 静态导出（NEXT_EXPORT=1）
+// 下不支持服务端 redirect，只能客户端跳转；但如果某个 JS chunk 在弱网/丢包下加载失败，
+// 水合根本不会执行，页面就会永远停在「正在进入工作台…」——这正是公网低速链路上
+// 最常见的卡死形态。
+//
+// 所以用三重兜底，从强到弱：
+//   1. <meta httpEquiv="refresh">：纯 HTML 层面的跳转，不执行任何 JS 就生效
+//      （React 19 会把它提升到 <head>，静态导出时会写进 index.html）。
+//   2. window.location.replace：整页跳转，不经过 App Router 的 RSC 拉取，
+//      避免「客户端路由取不到 RSC 载荷就原地不动」。
+//   3. <a> 链接：JS 全挂时用户仍可手动点。
 export default function Home() {
-  const router = useRouter();
   useEffect(() => {
-    router.replace("/function/tasks");
-  }, [router]);
+    window.location.replace("/function/tasks/");
+  }, []);
+
   return (
-    <div className="flex h-dvh items-center justify-center text-muted-foreground">
-      正在进入工作台…
-    </div>
+    <>
+      <meta httpEquiv="refresh" content="0; url=/function/tasks/" />
+      <div className="flex h-dvh flex-col items-center justify-center gap-3 text-muted-foreground">
+        <span>正在进入工作台…</span>
+        <noscript>
+          <a className="underline" href="/function/tasks/">
+            如果页面没有自动跳转，点这里
+          </a>
+        </noscript>
+      </div>
+    </>
   );
 }
