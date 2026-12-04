@@ -1196,6 +1196,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/chat/mentions", s.searchChatMentions)
 	mux.HandleFunc("POST /api/chat", s.chat)
 	mux.HandleFunc("POST /api/chat/upload", s.chatUpload) // 方式1 文件上传:落到会话/任务工作目录 uploads/
+	// 分片上传：大文件走 init/chunk/finish 三段，避免单请求撞 Cloudflare 100s 超时。
+	mux.HandleFunc("POST /api/chat/upload/init", s.chatUploadInit)
+	mux.HandleFunc("POST /api/chat/upload/chunk", s.chatUploadChunk)
+	mux.HandleFunc("POST /api/chat/upload/finish", s.chatUploadFinish)
 	mux.HandleFunc("GET /api/tasks/{id}/chat/status", s.taskChatStatus)
 	mux.HandleFunc("POST /api/tasks/{id}/chat/stop", s.stopChat)
 

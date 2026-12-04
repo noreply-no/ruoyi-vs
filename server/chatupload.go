@@ -46,30 +46,12 @@ type chatAttachment struct {
 //	scope=staging → <workDir>/drafts/<id>/uploads/   (建任务前暂存:任务尚无 ID,
 //	                文件先落这里,前端按返回的 abs 绝对路径写进任务描述)
 func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
-	var sub string
-	taskScoped := false
-	switch r.URL.Query().Get("scope") {
-	case "task":
-		sub = "tasks"
-		taskScoped = true
-	case "session":
-		sub = "sessions"
-	case "staging":
-		sub = "drafts"
-	default:
-		writeErr(w, 400, "scope 必须是 task / session / staging")
-		return
-	}
 	id := r.URL.Query().Get("id")
-	if !safeChatID.MatchString(id) {
-		writeErr(w, 400, "非法 id")
+	sub, taskScoped, ok := s.resolveUploadTarget(w, r.URL.Query().Get("scope"), id)
+	if !ok {
 		return
 	}
 	if taskScoped {
-		if s.m.ResolveTask(id) == nil {
-			writeErr(w, 404, "task not found")
-			return
-		}
 		if !s.engine.beginTaskOperation(id) {
 			writeErr(w, http.StatusConflict, "任务正在删除，无法上传附件")
 			return
@@ -108,14 +90,32 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"attachments": out})
 }
 
-// saveUploadUnique creates the destination with O_EXCL so two concurrent uploads
-// with the same filename cannot clobber each other.
+// saveUploadUnique 把 multipart 文件落到 dir 下的唯一文件名。
 func saveUploadUnique(dir, name string, hdr *multipart.FileHeader) (string, error) {
 	src, err := hdr.Open()
 	if err != nil {
 		return "", err
 	}
 	defer src.Close()
+	out, dest, err := createUniqueFile(dir, name)
+	if err != nil {
+		return "", err
+	}
+	_, copyErr := io.Copy(out, src)
+	closeErr := out.Close()
+	if copyErr != nil || closeErr != nil {
+		_ = os.Remove(dest)
+		if copyErr != nil {
+			return "", copyErr
+		}
+		return "", closeErr
+	}
+	return dest, nil
+}
+
+// createUniqueFile creates the destination with O_EXCL so two concurrent uploads
+// with the same filename cannot clobber each other; 同名时依次尝试 -1/-2… 后缀。
+func createUniqueFile(dir, name string) (*os.File, string, error) {
 	ext := filepath.Ext(name)
 	stem := strings.TrimSuffix(name, ext)
 	for i := 0; i < 10000; i++ {
@@ -128,20 +128,11 @@ func saveUploadUnique(dir, name string, hdr *multipart.FileHeader) (string, erro
 			continue
 		}
 		if err != nil {
-			return "", err
+			return nil, "", err
 		}
-		_, copyErr := io.Copy(out, src)
-		closeErr := out.Close()
-		if copyErr != nil || closeErr != nil {
-			_ = os.Remove(dest)
-			if copyErr != nil {
-				return "", copyErr
-			}
-			return "", closeErr
-		}
-		return dest, nil
+		return out, dest, nil
 	}
-	return "", fmt.Errorf("同名附件过多")
+	return nil, "", fmt.Errorf("同名附件过多")
 }
 
 // composeAgentMessage appends an attachment manifest to the user's message so the agent

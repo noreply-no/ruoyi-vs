@@ -1412,6 +1412,95 @@ export const api = {
     if (!r.ok) throw new Error(`上传失败: ${r.status} ${await r.text()}`);
     return r.json() as Promise<{ attachments: ChatAttachment[] }>;
   },
+  // 分片上传：单个大文件切成 256KiB 分片并发上传，再让后端按序拼接。
+  // 走这条路的理由：经 Cloudflare Tunnel 的公网链路单流吞吐很低，10MB+ 的单次
+  // POST 会先撞 Cloudflare 100s 源站超时（524）；分片后每个请求都短，且能并发
+  // 提升聚合吞吐、单片刻失败可重试、进度可按片精确显示。
+  chatUploadChunked: async (
+    scope: "task" | "session" | "staging",
+    id: string,
+    file: File,
+    onProgress?: (sent: number, total: number) => void,
+    concurrency = 4,
+  ): Promise<ChatAttachment> => {
+    const token = getToken();
+    const auth: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
+    const initRes = await fetch(apiUrl(`/api/chat/upload/init`), {
+      method: "POST",
+      headers: { ...auth, "Content-Type": "application/json" },
+      body: JSON.stringify({ scope, id, name: file.name, size: file.size }),
+    });
+    if (!initRes.ok) throw new Error(`初始化上传失败: ${initRes.status} ${await initRes.text()}`);
+    const init = (await initRes.json()) as { upload_id: string; chunk_size: number };
+    const chunkSize = init.chunk_size || 256 << 10;
+    const total = Math.max(1, Math.ceil(file.size / chunkSize));
+    let sent = 0;
+    const queue: number[] = Array.from({ length: total }, (_, i) => i);
+
+    const sendOne = async (idx: number) => {
+      const start = idx * chunkSize;
+      const blob = file.slice(start, Math.min(start + chunkSize, file.size));
+      for (let attempt = 1; ; attempt++) {
+        try {
+          const r = await fetch(apiUrl(`/api/chat/upload/chunk?upload_id=${init.upload_id}&index=${idx}`), {
+            method: "POST",
+            headers: { ...auth, "Content-Type": "application/octet-stream" },
+            body: blob,
+          });
+          if (!r.ok) throw new Error(`第 ${idx + 1}/${total} 片失败: ${r.status}`);
+          sent += blob.size;
+          onProgress?.(sent, file.size);
+          return;
+        } catch (e) {
+          if (attempt >= 3) throw e;
+          await new Promise((res) => setTimeout(res, 600 * attempt));
+        }
+      }
+    };
+
+    const workers = Array.from({ length: Math.min(Math.max(1, concurrency), total) }, async () => {
+      for (;;) {
+        const idx = queue.shift();
+        if (idx === undefined) return;
+        await sendOne(idx);
+      }
+    });
+    await Promise.all(workers);
+
+    const finRes = await fetch(apiUrl(`/api/chat/upload/finish`), {
+      method: "POST",
+      headers: { ...auth, "Content-Type": "application/json" },
+      body: JSON.stringify({ upload_id: init.upload_id }),
+    });
+    if (!finRes.ok) throw new Error(`合并分片失败: ${finRes.status} ${await finRes.text()}`);
+    const data = (await finRes.json()) as { attachments: ChatAttachment[] };
+    const att = data.attachments?.[0];
+    if (!att) throw new Error("合并后未返回附件信息");
+    return att;
+  },
+
+  // chatUploadSmart 按文件大小自动选路：小文件走原来的单次 multipart（一次往返更省事），
+  // 大文件走分片并发。onProgress 只在分片路径下回调。
+  chatUploadSmart: async (
+    scope: "task" | "session" | "staging",
+    id: string,
+    files: File[],
+    onProgress?: (sent: number, total: number) => void,
+  ): Promise<{ attachments: ChatAttachment[] }> => {
+    const CHUNK_THRESHOLD = 3 * 1024 * 1024; // 3MiB 以上才值得切片
+    const small = files.filter((f) => f.size <= CHUNK_THRESHOLD);
+    const big = files.filter((f) => f.size > CHUNK_THRESHOLD);
+    const attachments: ChatAttachment[] = [];
+    if (small.length > 0) {
+      const r = await api.chatUpload(scope, id, small);
+      attachments.push(...r.attachments);
+    }
+    for (const f of big) {
+      attachments.push(await api.chatUploadChunked(scope, id, f, onProgress));
+    }
+    return { attachments };
+  },
+
   stopChat: (taskId: string) => post<{ status: string }>(`/tasks/${taskId}/chat/stop`, {}),
   gc: (ttl = 86400) => post<{ removed: number }>(`/gc?ttl=${ttl}`, {}),
 

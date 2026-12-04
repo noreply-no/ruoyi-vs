@@ -410,7 +410,7 @@ function DraftChat({
     setUploading(true);
     try {
       const c = await api.createConversation(agentKey, "", llmProfileId);
-      const r = await api.chatUpload("session", `conv-${c.id}`, files);
+      const r = await api.chatUploadSmart("session", `conv-${c.id}`, files);
       onStarted(c, { input, attachments: r.attachments });
     } catch (e) {
       toast.error(`上传失败：${(e as Error).message}`);
@@ -713,7 +713,7 @@ function ChatView({
     if (files.length === 0) return;
     setUploading(true);
     try {
-      const r = await api.chatUpload("session", `conv-${conv.id}`, files);
+      const r = await api.chatUploadSmart("session", `conv-${conv.id}`, files);
       setAttachments((prev) => [...prev, ...r.attachments]);
     } catch (e) {
       toast.error(`上传失败：${(e as Error).message}`);

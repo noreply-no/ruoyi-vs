@@ -3512,6 +3512,7 @@ function CreateTaskSheet({
   });
   // 方式1 文件上传:建任务前把文件暂存到 drafts/<draftId>/uploads/,拿回绝对路径追加进描述。
   const [uploading, setUploading] = React.useState(false);
+  const [uploadPct, setUploadPct] = React.useState(0);
   const [uploadCount, setUploadCount] = React.useState(0);
   const draftIdRef = React.useRef<string>("");
   const fileInputRef = React.useRef<HTMLInputElement>(null);
@@ -3539,10 +3540,14 @@ function CreateTaskSheet({
         globalThis.crypto?.randomUUID?.() ?? `d${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
     }
     setUploading(true);
+    setUploadPct(0);
     try {
-      const r = await api.chatUpload("staging", draftIdRef.current, Array.from(files));
+      const r = await api.chatUploadSmart("staging", draftIdRef.current, Array.from(files), (sent, total) =>
+        setUploadPct(total > 0 ? Math.min(99, Math.round((sent / total) * 100)) : 0),
+      );
       setDescription((prev) => appendUploads(prev, r.attachments));
       setUploadCount((n) => n + r.attachments.length);
+      setUploadPct(100);
     } catch (e) {
       toast.error(`上传失败：${(e as Error).message}`);
     } finally {
@@ -3697,12 +3702,14 @@ function CreateTaskSheet({
                   disabled={uploading}
                 >
                   {uploading ? <Loader2Icon className="animate-spin" /> : <PaperclipIcon />}
-                  上传文件
+                  {uploading ? (uploadPct > 0 ? `上传中 ${uploadPct}%` : "上传中") : "上传文件"}
                 </Button>
                 <span className="text-muted-foreground text-xs">
-                  {uploadCount > 0
-                    ? `已上传 ${uploadCount} 个文件，绝对路径已追加到描述末尾（可编辑）`
-                    : "可多选；上传后把文件的绝对路径追加到描述，供 worker 用 Read/Bash 打开"}
+                  {uploading
+                    ? `正在上传，链路较慢时请勿关闭页面（${uploadPct}%）`
+                    : uploadCount > 0
+                      ? `已上传 ${uploadCount} 个文件，绝对路径已追加到描述末尾（可编辑）`
+                      : "可多选；上传后把文件的绝对路径追加到描述，供 worker 用 Read/Bash 打开"}
                 </span>
               </div>
             </div>
