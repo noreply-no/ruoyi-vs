@@ -57,7 +57,14 @@ export default function Layout({ children }: Readonly<{ children: ReactNode }>) 
     PREFERENCE_DEFAULTS.sidebar_collapsible,
   );
 
-  if (!authed) return null;
+  // 未确认登录态前不渲染受保护 UI（避免受保护界面的 API 调用闪现）。
+  // 但不要返回 null：白屏无法区分「正在检查」和「JS 挂了/接口卡住」，
+  // 公网低速链路上很容易被误判成页面卡死。
+  if (!authed) {
+    return (
+      <div className="flex h-dvh items-center justify-center text-muted-foreground">正在进入工作台…</div>
+    );
+  }
 
   return (
     <SidebarProvider
