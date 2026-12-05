@@ -344,6 +344,35 @@ function triggerBlobDownload(blob: Blob, filename: string) {
   }, 30_000);
 }
 
+// ---- 任务列表查询参数（服务端筛选/排序/分页）----
+export type TaskListQuery = {
+  /** 关键词：匹配名称/分类/描述/目标/ID */
+  q?: string;
+  /** all 或某个状态值 */
+  status?: string;
+  /** all | uncategorized | 分类 id */
+  category?: string;
+  /** id | created | duration | status */
+  sort?: string;
+  /** asc | desc */
+  dir?: string;
+  limit?: number;
+  offset?: number;
+};
+
+/** 侧栏/状态灯用的全量计数，不受分页影响。 */
+export type TaskListFacets = { total: number; uncategorized: number; running: number };
+
+function taskListQueryString(query: TaskListQuery): string {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(query)) {
+    if (value === undefined || value === null || value === "") continue;
+    params.set(key, String(value));
+  }
+  const qs = params.toString();
+  return qs ? `?${qs}` : "";
+}
+
 export const api = {
   // 后端应用版本号（release 时由 ldflags 注入，默认 "dev"）。
   health: () => get<{ ok: boolean; status: string }>("/health"),
@@ -376,8 +405,21 @@ export const api = {
   revokeCurrentSession: () => post<{ ok: boolean }>("/sessions/revoke-current", {}),
 
   // ---- tasks ----
-  tasks: () =>
-    get<{ tasks: Task[]; active: string }>("/tasks").then((r) => ({ tasks: arr(r.tasks), active: r.active ?? "" })),
+  // 列表接口在服务端做筛选/排序/分页：任务页一次只取当前页（默认 20 条），
+  // 几百个任务时单次响应从 300KB+ 降到十几 KB。不传任何参数时后端仍返回全量，
+  // 旧调用方与脚本行为不变。
+  tasks: (query: TaskListQuery = {}) =>
+    get<{ tasks: Task[]; active: string; total?: number; facets?: TaskListFacets }>(
+      `/tasks${taskListQueryString(query)}`,
+    ).then((r) => {
+      const list = arr(r.tasks);
+      return {
+        tasks: list,
+        active: r.active ?? "",
+        total: typeof r.total === "number" ? r.total : list.length,
+        facets: r.facets ?? { total: list.length, uncategorized: 0, running: 0 },
+      };
+    }),
   task: (id: string) => get<Task>(`/tasks/${encodeURIComponent(id)}`),
   // 任务出口回执（issue #39）：构建时只读快照，非实时值。
   taskEgress: (id: string) => get<TaskEgressResponse>(`/tasks/${encodeURIComponent(id)}/egress`),

@@ -1638,6 +1638,24 @@ func (d *DB) TaskListMetricsAll() (map[int64]TaskListMetrics, error) {
 	return d.taskListMetrics("WHERE task.deleted_at IS NULL")
 }
 
+// TaskListMetricsFor 只取指定任务集合的聚合指标。列表分页后前端只渲染当前页，
+// 没必要为全部任务跑一遍 5 个 LATERAL 子查询——368 个任务时这是列表接口的
+// 主要 CPU 成本，限制到 20 条后几乎归零。
+func (d *DB) TaskListMetricsFor(taskIDs []int64) (map[int64]TaskListMetrics, error) {
+	if len(taskIDs) == 0 {
+		return map[int64]TaskListMetrics{}, nil
+	}
+	placeholders := make([]string, len(taskIDs))
+	args := make([]any, len(taskIDs))
+	for i, id := range taskIDs {
+		placeholders[i] = "$" + strconv.Itoa(i+1)
+		args[i] = id
+	}
+	return d.taskListMetrics(
+		"WHERE task.deleted_at IS NULL AND task.id IN ("+strings.Join(placeholders, ",")+")",
+		args...)
+}
+
 func (d *DB) taskListMetrics(where string, args ...any) (map[int64]TaskListMetrics, error) {
 	rows, err := d.Query(`
 		SELECT task.exploration_id,

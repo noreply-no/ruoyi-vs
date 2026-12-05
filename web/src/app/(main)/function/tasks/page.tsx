@@ -120,7 +120,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { api } from "@/lib/api";
+import { api, type TaskListFacets } from "@/lib/api";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { type SortDirection, useStoredSortPreference } from "@/lib/sort-preference";
 import type {
@@ -358,51 +358,18 @@ const TASK_SORT_FIELDS: readonly TaskSortField[] = ["id", "created", "duration",
 const TASK_SORT_PREFERENCE_KEY = "ruoyi_task_list_sort";
 const TASK_FILTER_PREFERENCE_KEY = "ruoyi_task_list_filters";
 
-const TASK_STATUS_RANK = new Map(STATUS_OPTIONS.map((option, index) => [option.value, index]));
-
 function taskIsPinned(task: Task): boolean {
   return task.pinned ?? Boolean(task.pinned_at);
 }
 
-function compareTaskIDs(left: string, right: string): number {
-  return left.localeCompare(right, undefined, { numeric: true, sensitivity: "base" });
-}
-
-function taskCreatedUnix(task: Task): number {
-  if (task.created_unix) return task.created_unix;
-  const parsed = Date.parse(task.created_at);
-  return Number.isNaN(parsed) ? 0 : Math.floor(parsed / 1000);
-}
-
-function compareTasks(left: Task, right: Task, field: TaskSortField, direction: SortDirection, nowSec: number): number {
-  const leftPinned = taskIsPinned(left);
-  const rightPinned = taskIsPinned(right);
-  if (leftPinned !== rightPinned) return leftPinned ? -1 : 1;
-  if (leftPinned && left.pinned_at !== right.pinned_at) {
-    return (right.pinned_at ?? "").localeCompare(left.pinned_at ?? "");
-  }
-
-  let compared = 0;
-  switch (field) {
-    case "created":
-      compared = taskCreatedUnix(left) - taskCreatedUnix(right);
-      break;
-    case "duration":
-      compared = taskDuration(left, nowSec) - taskDuration(right, nowSec);
-      break;
-    case "status":
-      compared = (TASK_STATUS_RANK.get(left.status) ?? 0) - (TASK_STATUS_RANK.get(right.status) ?? 0);
-      break;
-    default:
-      compared = compareTaskIDs(left.id, right.id);
-  }
-  if (compared !== 0) return direction === "asc" ? compared : -compared;
-  return -compareTaskIDs(left.id, right.id);
-}
-
 export default function TasksPage() {
   const [activeTab, setActiveTab] = React.useState("current");
+  // tasks 只保存「当前页」：筛选/排序/切片都在服务端完成（见 server/task_list.go）。
   const [tasks, setTasks] = React.useState<Task[]>([]);
+  // taskTotal 是过滤后的总条数（用于分页器与「x/y 条」），facets 是全量计数
+  // （侧栏/状态灯），两者都与当前页无关。
+  const [taskTotal, setTaskTotal] = React.useState(0);
+  const [facets, setFacets] = React.useState<TaskListFacets>({ total: 0, uncategorized: 0, running: 0 });
   const [categories, setCategories] = React.useState<TaskCategory[]>([]);
   const [categoriesLoaded, setCategoriesLoaded] = React.useState(false);
   const [query, setQuery] = React.useState("");
@@ -494,32 +461,16 @@ export default function TasksPage() {
     );
   }, [categoryFilter, filtersHydrated, statusFilter]);
 
-  const filtered = React.useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return tasks.filter((t) => {
-      if (statusFilter !== "all" && t.status !== statusFilter) return false;
-      if (categoryFilter === UNCATEGORIZED_VALUE && t.category_id != null) return false;
-      if (
-        categoryFilter !== "all" &&
-        categoryFilter !== UNCATEGORIZED_VALUE &&
-        String(t.category_id) !== categoryFilter
-      )
-        return false;
-      if (!q) return true;
-      return (
-        (t.name ?? "").toLowerCase().includes(q) ||
-        (t.category_name ?? "").toLowerCase().includes(q) ||
-        t.description.toLowerCase().includes(q) ||
-        t.goal.toLowerCase().includes(q) ||
-        t.id.toLowerCase().includes(q)
-      );
-    });
-  }, [tasks, query, statusFilter, categoryFilter]);
+  // 搜索防抖：每敲一个字就发一次列表请求会把后端打满，250ms 足够跟手。
+  const [debouncedQuery, setDebouncedQuery] = React.useState("");
+  React.useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedQuery(query.trim()), 250);
+    return () => window.clearTimeout(timer);
+  }, [query]);
 
-  const sortNowSec = sortField === "duration" ? nowSec : 0;
-  const ordered = React.useMemo(() => {
-    return [...filtered].sort((left, right) => compareTasks(left, right, sortField, sortDirection, sortNowSec));
-  }, [filtered, sortDirection, sortField, sortNowSec]);
+  // 筛选/排序/分页都由服务端完成，客户端不再过滤或重排——前端排序只能对已下载的
+  // 数据排序，分页之后就会跨页错乱。这里只保留「当前页」这一层。
+  const paginated = tasks;
 
   const sortTasksBy = React.useCallback(
     (field: TaskSortField) => {
@@ -532,27 +483,33 @@ export default function TasksPage() {
   );
 
   // reset to page 1 whenever filters or ordering change
-  // biome-ignore lint/correctness/useExhaustiveDependencies: both filters intentionally reset pagination.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 筛选与排序变化都要回到第一页
   React.useEffect(() => {
     setPage(1);
-  }, [query, statusFilter, categoryFilter, sortField, sortDirection]);
+  }, [debouncedQuery, statusFilter, categoryFilter, sortField, sortDirection]);
 
-  const paginated = React.useMemo(
-    () => ordered.slice((page - 1) * pageSize, page * pageSize),
-    [ordered, page, pageSize],
-  );
-
-  // 多选删除:选择跨翻页/筛选保留,只在任务真的消失(被删或后端不再返回)时收敛。
+  // 多选删除：选择跨翻页/筛选保留。分页之后 tasks 只有当前页，不能再拿它当
+  // 「任务是否还存在」的依据——那会在翻页时把别页的选择清掉。改为维护一份
+  // id→任务 的映射（批量操作要按状态决定能不能暂停/归档）：当前页能查到的用
+  // 最新值，查不到（已翻走）的沿用上一次缓存；映射只保留「已选」的 id，
+  // 取消选择或删除后自动收敛，不会随浏览过的页数无限增长。
   const [selectedIds, setSelectedIds] = React.useState<Set<string>>(() => new Set());
+  const [selectedTaskMap, setSelectedTaskMap] = React.useState<Map<string, Task>>(() => new Map());
 
   React.useEffect(() => {
-    setSelectedIds((prev) => {
-      if (prev.size === 0) return prev;
-      const live = new Set(tasks.map((t) => t.id));
-      const next = new Set([...prev].filter((id) => live.has(id)));
-      return next.size === prev.size ? prev : next;
+    setSelectedTaskMap((prev) => {
+      const next = new Map<string, Task>();
+      let changed = prev.size !== selectedIds.size;
+      for (const id of selectedIds) {
+        const task = tasks.find((t) => t.id === id) ?? prev.get(id);
+        if (!task) continue;
+        next.set(id, task);
+        if (!changed && prev.get(id) !== task) changed = true;
+      }
+      // 内容完全一致时返回原 Map，避免轮询触发一次多余渲染。
+      return changed || next.size !== prev.size ? next : prev;
     });
-  }, [tasks]);
+  }, [tasks, selectedIds]);
 
   const toggleSelected = React.useCallback((id: string, checked: boolean) => {
     setSelectedIds((prev) => {
@@ -596,9 +553,26 @@ export default function TasksPage() {
 
   const load = React.useCallback(() => {
     api
-      .tasks()
+      .tasks({
+        q: debouncedQuery,
+        status: statusFilter,
+        category: categoryFilter,
+        sort: sortField,
+        dir: sortDirection,
+        limit: pageSize,
+        offset: (page - 1) * pageSize,
+      })
       .then((r) => {
         const next = r.tasks.map((t) => (t.id === r.active ? { ...t, active: true } : t));
+        // 值没变就返回原对象，避免轮询把整页重渲染一遍。
+        setTaskTotal((prev) => (prev === r.total ? prev : r.total));
+        setFacets((prev) =>
+          prev.total === r.facets.total &&
+          prev.uncategorized === r.facets.uncategorized &&
+          prev.running === r.facets.running
+            ? prev
+            : r.facets,
+        );
         const sig = JSON.stringify(next);
         if (sig === lastRef.current) return;
         lastRef.current = sig;
@@ -607,7 +581,7 @@ export default function TasksPage() {
       .catch(() => {
         // Polling is best-effort; the next interval retries automatically.
       });
-  }, []);
+  }, [debouncedQuery, statusFilter, categoryFilter, sortField, sortDirection, page, pageSize]);
 
   const loadCategories = React.useCallback(() => {
     api
@@ -656,7 +630,7 @@ export default function TasksPage() {
 
   // 只在确有 running 任务时才每秒 tick——其余情况「运行时长」是静态值,空转的 tick 会白白
   // 重渲染整张表。
-  const hasRunning = React.useMemo(() => tasks.some((t) => t.status === "running"), [tasks]);
+  const hasRunning = facets.running > 0;
 
   // tick every second so running tasks' 运行时长 counts up live.
   React.useEffect(() => {
@@ -834,7 +808,11 @@ export default function TasksPage() {
     [load],
   );
 
-  const selectedTasks = React.useMemo(() => tasks.filter((task) => selectedIds.has(task.id)), [tasks, selectedIds]);
+  const selectedTasks = React.useMemo(
+    () =>
+      [...selectedIds].map((id) => selectedTaskMap.get(id)).filter((task): task is Task => task !== undefined),
+    [selectedIds, selectedTaskMap],
+  );
   const pausableTaskIDs = React.useMemo(
     () => selectedTasks.filter((task) => taskControlAction(task.status) === "pause").map((task) => task.id),
     [selectedTasks],
@@ -1019,9 +997,7 @@ export default function TasksPage() {
                   </SelectGroup>
                 </SelectContent>
               </Select>
-              <span className="text-muted-foreground text-xs tabular-nums">
-                {filtered.length}/{tasks.length} 条
-              </span>
+              <span className="text-muted-foreground text-xs tabular-nums">{taskTotal} 条</span>
               {selectedIds.size > 0 && (
                 <>
                   <span className="text-xs tabular-nums">已选 {selectedIds.size} 个</span>
@@ -1082,20 +1058,18 @@ export default function TasksPage() {
               <ConcurrencySettingsDialog />
               <CategoryManagementSheet
                 categories={categories}
-                tasks={tasks}
                 onChanged={refreshCategoriesAndTasks}
                 onTaskMoved={applyTaskCategoryMove}
               />
               <BatchCreateDialog onCreated={refreshCategoriesAndTasks} />
               <CreateTaskSheet
-                tasks={tasks}
                 categories={categories}
                 onCreated={refreshCategoriesAndTasks}
                 onCategoriesChanged={refreshCategoriesAndTasks}
               />
             </div>
 
-            {tasks.length === 0 ? (
+            {facets.total === 0 ? (
               llmReady === false ? (
                 // 冷启动第一屏：没配 LLM 时空列表只会让人茫然——直接给出下一步。
                 <div className="mx-4 flex flex-col items-center justify-center gap-3 rounded-lg border border-dashed py-16 text-center lg:mx-6">
@@ -1113,7 +1087,7 @@ export default function TasksPage() {
                   暂无任务，点击右上角「新建任务」开始。
                 </div>
               )
-            ) : filtered.length === 0 ? (
+            ) : taskTotal === 0 ? (
               <div className="mx-4 flex items-center justify-center rounded-lg border border-dashed py-20 text-muted-foreground text-sm lg:mx-6">
                 没有匹配的任务。
               </div>
@@ -1218,7 +1192,7 @@ export default function TasksPage() {
             <TablePagination
               page={page}
               pageSize={pageSize}
-              total={filtered.length}
+              total={taskTotal}
               onPageChange={setPage}
               onPageSizeChange={(nextPageSize) => {
                 setPageSize(nextPageSize);
@@ -3152,16 +3126,17 @@ function CategoryTaskDragPreview({ task }: { task: Task }) {
 
 function CategoryManagementSheet({
   categories,
-  tasks,
   onChanged,
   onTaskMoved,
 }: {
   categories: TaskCategory[];
-  tasks: Task[];
   onChanged: () => void;
   onTaskMoved: (taskID: string, category: TaskCategory | null) => void;
 }) {
   const [open, setOpen] = React.useState(false);
+  // 列表接口已改为分页，抽屉却需要看到全部任务（拖拽分栏、各分类计数），
+  // 所以打开时单独取一次全量（不传 limit）。
+  const [tasks, setTasks] = React.useState<Task[]>([]);
   const [selectedView, setSelectedView] = React.useState<CategoryManagementView>("new");
   const [draftName, setDraftName] = React.useState("");
   const [saving, setSaving] = React.useState(false);
@@ -3174,6 +3149,22 @@ function CategoryManagementSheet({
     useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
     useSensor(KeyboardSensor),
   );
+
+  React.useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    api
+      .tasks()
+      .then((r) => {
+        if (!cancelled) setTasks(r.tasks);
+      })
+      .catch(() => {
+        // 抽屉里的计数是辅助信息，取不到就保持上一次的数据。
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open]);
 
   React.useEffect(() => {
     if (open && !wasOpen.current) {
@@ -3474,17 +3465,17 @@ function CategoryManagementSheet({
 }
 
 function CreateTaskSheet({
-  tasks,
   categories,
   onCreated,
   onCategoriesChanged,
 }: {
-  tasks: Task[];
   categories: TaskCategory[];
   onCreated: () => void;
   onCategoriesChanged: () => void;
 }) {
   const [open, setOpen] = React.useState(false);
+  // 「关联任务」选择器要能搜到全部任务；列表接口分页后拿不到全量，打开时补取一次。
+  const [tasks, setTasks] = React.useState<Task[]>([]);
   const [name, setName] = React.useState("");
   const [categoryID, setCategoryID] = React.useState<number | undefined>(undefined);
   const [description, setDescription] = React.useState("");
@@ -3529,6 +3520,23 @@ function CreateTaskSheet({
       .then(setCompanies)
       .catch(() => setCompanies([]));
   }, []);
+
+  // 「关联任务」候选：打开抽屉时取一次全量（分页接口默认只给当前页）。
+  React.useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    api
+      .tasks()
+      .then((r) => {
+        if (!cancelled) setTasks(r.tasks);
+      })
+      .catch(() => {
+        // 候选列表取不到时保持原样，用户仍可先建任务再补关联。
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open]);
 
   // pickFiles uploads the chosen files into this draft's staging dir and appends their
   // absolute paths to the description; the task's agents open them by path via Read/Bash.

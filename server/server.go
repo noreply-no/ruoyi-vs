@@ -1359,7 +1359,9 @@ func (s *Server) Handler() http.Handler {
 	// frontend shell swallows it.
 	root.Handle("/api", api)
 	root.Handle("/", s.webuiHandler())
-	return root
+	// gzip 在最外层：/api 的 JSON 与内嵌前端的 js/css/html 都是未压缩文本，
+	// 列表接口单次 300KB+ 的 JSON 能压到 3%~4%。中间件自身精确跳过 SSE 与二进制。
+	return gzipMiddleware(root)
 }
 
 // --- handlers ---
@@ -1462,24 +1464,93 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, out)
 }
 
+// listTasks 返回任务列表。
+//
+// 查询参数（全部可选，不传时行为与旧版一致：全量、按置顶+id 倒序）：
+//
+//	q=关键词  status=all|<状态>  category=all|uncategorized|<id>
+//	sort=id|created|duration|status  dir=asc|desc  limit=N  offset=M
+//
+// 筛选与排序在服务端完成（任务本来就在 Manager 内存里），只序列化当前页；
+// 响应额外带 total（过滤后的总数）与 facets（侧栏计数，与分页无关）。
 func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
+	opts := parseTaskListOptions(r)
+
 	active := ""
 	if t := s.m.ActiveTask(); t != nil {
 		active = t.ID
 	}
 	list := s.m.List()
-	metrics, _ := s.m.PG().TaskListMetricsAll()
-	archiveBlockers, _ := s.m.PG().TaskArchiveBlockers()
-	dtos := make([]TaskDTO, 0, len(list))
+
+	rows := make([]taskListRow, 0, len(list))
+	facets := taskListFacets{Total: len(list)}
 	for _, t := range list {
-		dto := taskDTO(t, s.resolvedTaskStatus(t))
+		lc := t.lifecycleSnapshot()
+		status := s.resolvedTaskStatus(t)
+		rows = append(rows, taskListRow{task: t, status: status, lc: lc})
+		if lc.CategoryID == nil {
+			facets.Uncategorized++
+		}
+		if status == "running" {
+			facets.Running++
+		}
+	}
+
+	// 过滤：原地收敛 rows。
+	kept := rows[:0]
+	for _, row := range rows {
+		if matchTaskList(row, opts) {
+			kept = append(kept, row)
+		}
+	}
+	rows = kept
+	total := len(rows)
+
+	// 指标只按需要取：duration 排序要用全量的「最后活动时间」，其余情况只需要
+	// 当前页那几条，避免为几百个任务跑 5 个 LATERAL 子查询。
+	liveActivity := func(t *Task) int64 { return s.engine.LastActivity(t.ID) }
+	var metrics map[int64]db.TaskListMetrics
+	if opts.Sort == "duration" {
+		metrics, _ = s.m.PG().TaskListMetricsAll()
+		sortTaskList(rows, opts, time.Now().Unix(), func(t *Task) int64 {
+			return maxInt64(metrics[t.ExpID].LastActivity, liveActivity(t))
+		})
+	} else {
+		sortTaskList(rows, opts, time.Now().Unix(), liveActivity)
+	}
+
+	// 分页。limit=0 表示不分页（旧客户端/脚本）。
+	if opts.Limit > 0 {
+		start := opts.Offset
+		if start > len(rows) {
+			start = len(rows)
+		}
+		end := start + opts.Limit
+		if end > len(rows) {
+			end = len(rows)
+		}
+		rows = rows[start:end]
+	}
+
+	if metrics == nil {
+		ids := make([]int64, 0, len(rows))
+		for _, row := range rows {
+			ids = append(ids, row.task.ExpID)
+		}
+		metrics, _ = s.m.PG().TaskListMetricsFor(ids)
+	}
+	archiveBlockers, _ := s.m.PG().TaskArchiveBlockers()
+
+	dtos := make([]TaskDTO, 0, len(rows))
+	for _, row := range rows {
+		dto := taskDTO(row.task, row.status)
 		applyTaskArchiveBlocker(&dto, archiveBlockers)
-		metric := metrics[t.ExpID]
+		metric := metrics[row.task.ExpID]
 		dto.Tokens = tokenTotalDTO(metric.Tokens)
 		// prefer the live in-memory heartbeat (fresher) and fall back to the
 		// persisted max activity time (survives restarts) for run-duration display.
 		dto.LastActivity = metric.LastActivity
-		if live := s.engine.LastActivity(t.ID); live > dto.LastActivity {
+		if live := liveActivity(row.task); live > dto.LastActivity {
 			dto.LastActivity = live
 		}
 		dto.GoalsTotal = metric.Goals.Total
@@ -1494,7 +1565,19 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		}
 		dtos = append(dtos, dto)
 	}
-	writeJSON(w, 200, map[string]any{"tasks": dtos, "active": active})
+	writeJSON(w, 200, map[string]any{
+		"tasks":  dtos,
+		"active": active,
+		"total":  total,
+		"facets": facets,
+	})
+}
+
+func maxInt64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
 }
 
 func (s *Server) resolvedTaskStatus(t *Task) string {
