@@ -30,9 +30,15 @@
     "run_worker_first": ["/api", "/api/*"]
   },
   "routes": [
-    // zone_name 是 zone 的 apex；如果控制台里这个域名是作为子域 zone 添加的，
-    // 改成实际的 zone 名即可。
-    { "pattern": "www.monoi.us.ci/*", "zone_name": "monoi.us.ci" }
+    // 用 custom_domain 而不是 zone route（{ pattern: "www.monoi.us.ci/*", zone_name }）。
+    //
+    // 两者效果一样：整个 hostname 归这个 Worker，等价于 www.monoi.us.ci/*。区别在于
+    // zone route 要求该 hostname 上已经存在一条 proxied DNS 记录，而 www 这条记录
+    // 目前不存在（DoH 查是 NXDOMAIN）；custom_domain 由 Cloudflare 自己建 DNS 记录
+    // 和证书，一步到位。另外 zone route 走的是 /zones/{id}/workers/routes 接口，
+    // 需要 Zone:Workers Routes:Edit，而 custom_domain 走 /accounts/{id}/workers/domains，
+    // 只需要 Workers Scripts:Edit。
+    { "pattern": "www.monoi.us.ci", "custom_domain": true }
   ],
   "vars": {
     // Cloudflare Tunnel 后面的 Go 后端，和原来保持不变。
