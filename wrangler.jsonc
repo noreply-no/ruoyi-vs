@@ -1,0 +1,43 @@
+// Cloudflare Workers 配置：www.monoi.us.ci 由这个 Worker 提供。
+//
+// 为什么不继续用 Pages：Pages 只支持 Custom domain（整个 hostname 归它），
+// 没有 Workers 那种「按路径挂路由」的能力。要用 www.monoi.us.ci/* 这样的
+// route，并且让 /api/* 和静态资源共用一个 hostname，只能走 Workers Static
+// Assets —— 它本来就是 Pages 的继任者（静态资源请求同样免费不限量）。
+//
+// 部署：npx wrangler deploy
+// 本地预览：cd web && npm run build:static && cd .. && npx wrangler dev
+{
+  "name": "ruoyi-frontend-worker",
+  "main": "./worker/index.ts",
+  // 固定在今天：compatibility_date >= 2026-12-22 时 fetch() 的 redirect 默认值
+  // 会从 follow 变成 error，而 Go 的 ServeMux 会对缺尾斜杠的路径回 301
+  // （/api/foo → /api/foo/）。保持 follow 才能让这类跳转对浏览器透明。
+  "compatibility_date": "2026-12-05",
+  "upload_source_maps": true,
+  "assets": {
+    // Next 的静态导出产物（web/next.config.mjs: output:"export"）
+    "directory": "./web/out",
+    "binding": "ASSETS",
+    // Next 用 trailingSlash:true，每个路由都有真实的 index.html / 404.html，
+    // 所以未命中的路径应该回 404.html，而不是 SPA 那样一律回 index.html
+    // （那会让 /api/typo 也返回 200 + HTML，排障时非常难看出来）。
+    "not_found_handling": "404-page",
+    // 关键一行：Static Assets 的默认语义是「先找文件，找不到才跑 Worker」。
+    // 不写这行，/api/* 匹配不到任何文件就会直接被 404.html 接走，永远到不了
+    // worker/index.ts 里的反代逻辑。这里只把 /api 与 /api/* 提到 Worker 优先，
+    // 其余请求仍然走静态资源层（不消耗 Workers 请求配额）。
+    "run_worker_first": ["/api", "/api/*"]
+  },
+  "routes": [
+    // zone_name 是 zone 的 apex；如果控制台里这个域名是作为子域 zone 添加的，
+    // 改成实际的 zone 名即可。
+    { "pattern": "www.monoi.us.ci/*", "zone_name": "monoi.us.ci" }
+  ],
+  "vars": {
+    // Cloudflare Tunnel 后面的 Go 后端，和原来保持不变。
+    // 用 vars 而不是 secret：它只是个公开域名，不是凭据。
+    "BACKEND_ORIGIN": "https://ruoyi-api.monoi.us.ci"
+  },
+  "observability": { "enabled": true }
+}

@@ -17,6 +17,9 @@ SHA256SUMS
 /web/.turbo/
 /web/.vercel/
 
+# wrangler dev 的本地状态（asset 清单 / 缓存），部署产物在 web/out 里
+/.wrangler/
+
 # Go embed 编译产物（构建时生成，不提交）
 /server/webui/dist/
 /server/web/
