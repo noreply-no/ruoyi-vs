@@ -283,14 +283,44 @@ ORDER BY c.name`)
 		return nil, err
 	}
 
-	// fetch scope rules for each company
+	// 一次取回全部 scope 规则再按公司分组：原实现逐公司调用 GetScope，N 家公司
+	// 就是 N 次额外往返（实测 60 家公司时 /api/companies 的主要成本）。
+	scopeByCompany, err := s.listScopesByCompany()
+	if err != nil {
+		return nil, err
+	}
 	for _, cws := range out {
-		cws.Scope, err = s.GetScope(cws.ID)
-		if err != nil {
-			return nil, err
+		if rules, ok := scopeByCompany[cws.ID]; ok {
+			cws.Scope = rules
+		} else {
+			// GetScope 对无规则的公司返回空切片而非 nil，保持 JSON 为 [] 不变。
+			cws.Scope = make([]ScopeRule, 0)
 		}
 	}
 	return out, nil
+}
+
+// listScopesByCompany 用一条查询取回全部公司的 scope 规则，按 company_id 分组。
+// 结果顺序与 GetScope 一致（id 升序），因此序列化输出与原实现逐字节等价。
+func (s *CompanyStore) listScopesByCompany() (map[int64][]ScopeRule, error) {
+	rows, err := s.db.Query(`
+SELECT id, company_id, kind,
+       COALESCE(domain,''), COALESCE(net::text,''), COALESCE(value,''), raw, COALESCE(reason,'')
+FROM company_scope
+ORDER BY company_id, id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64][]ScopeRule{}
+	for rows.Next() {
+		var r ScopeRule
+		if err := rows.Scan(&r.ID, &r.CompanyID, &r.Kind, &r.Domain, &r.Net, &r.Value, &r.Raw, &r.Reason); err != nil {
+			return nil, err
+		}
+		out[r.CompanyID] = append(out[r.CompanyID], r)
+	}
+	return out, rows.Err()
 }
 
 // GetScope returns all scope rules for a company.

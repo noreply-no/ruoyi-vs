@@ -53,10 +53,16 @@ type Server struct {
 	engine *Engine
 	ctx    context.Context
 
-	skillDir string       // root directory for skill subdirectories
-	keyDir   string       // directory holding jwt.key (next to the executable)
-	dataDir  string       // browsable workspace root
-	jwtKey   atomic.Value // HS256 signing key ([]byte); replaceable to revoke sessions
+	// skillDir 是技能子目录的根。skillCache 缓存该目录的文件系统快照
+	// （解析 SKILL.md + 标签 + 文件树）：这些数据只在技能增删改时变化，但
+	// /api/skills 每次请求都会重算——32 个 SKILL.md 被读两遍（LoadDir 一次、
+	// LoadSkillTags 一次）再逐目录递归 walk。写操作主动失效，TTL 兜底覆盖
+	// 绕过 API 的直接文件改动。
+	skillDir   string
+	skillCache skillFsCache
+	keyDir     string       // directory holding jwt.key (next to the executable)
+	dataDir    string       // browsable workspace root
+	jwtKey     atomic.Value // HS256 signing key ([]byte); replaceable to revoke sessions
 	// revokeCache 是会话吊销状态（审计 B1）：哨兵 iat + jti 集合的内存缓存，
 	// 30s TTL 从 settings 刷新；首次使用时惰性初始化。
 	revokeCache     *revocationCache
@@ -992,7 +998,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PATCH /api/tasks/{id}/constraints/{cid}", s.editConstraint)    // 约束管理:修改约束
 	mux.HandleFunc("DELETE /api/tasks/{id}/constraints/{cid}", s.deleteConstraint) // 约束管理:删除约束
 	mux.HandleFunc("POST /api/tasks/{id}/control", s.control)
-	mux.HandleFunc("POST /api/tasks/{id}/restart", s.restartTask)    // 超时任务重启（issue #110：timeout → running 续跑）
+	mux.HandleFunc("POST /api/tasks/{id}/restart", s.restartTask)     // 超时任务重启（issue #110：timeout → running 续跑）
 	mux.HandleFunc("POST /api/tasks/{id}/autopilot", s.taskAutopilot) // 一键自主推进（开关 + 可选恢复）
 	mux.HandleFunc("PUT /api/tasks/{id}/llm", s.updateTaskLLMProfiles)
 	mux.HandleFunc("GET /api/tasks/{id}/llm/resolution", s.taskLLMResolutionHandler)

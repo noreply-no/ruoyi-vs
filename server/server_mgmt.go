@@ -24,7 +24,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/Autumn-27/norma/llm"
-	"github.com/Autumn-27/norma/skill"
 	"github.com/noreply-no/ruoyi8/agent"
 	"github.com/noreply-no/ruoyi8/db"
 	"github.com/noreply-no/ruoyi8/llmpresets"
@@ -998,25 +997,16 @@ type skillFileNode struct {
 }
 
 func (s *Server) fsListSkills(w http.ResponseWriter, r *http.Request) {
-	_ = os.MkdirAll(s.skillDir, 0o755)
-	allReg, _ := skill.LoadDir(s.skillDir)
-	metaByDir := map[string]skill.Skill{}
-	if allReg != nil {
-		for _, sk := range allReg.List() {
-			if sk.Dir != "" {
-				metaByDir[filepath.Base(sk.Dir)] = sk
-			}
-		}
-	}
-	entries, err := os.ReadDir(s.skillDir)
+	// 文件系统侧（解析 SKILL.md/标签、递归文件树）走快照缓存：原本每次请求
+	// 都把 32 个 SKILL.md 读两遍并重新 walk 全部子目录，实测 ~4ms/次。
+	fsEntries, err := s.skillFsEntries()
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	// 标准化标签（CWE/ATT&CK/class）：可选元数据，解析失败只是没有标签。
-	tagsByDir := LoadSkillTags(s.skillDir)
 	// Usage is best-effort decoration: a ledger read failure leaves the counts at
-	// zero rather than failing the skill list itself.
+	// zero rather than failing the skill list itself. 用量是每次现查的 DB 数据，
+	// 不进快照——技能被调用后统计要立即反映，不能等 TTL。
 	statBySkill := map[string]db.SkillStat{}
 	if s.m.pg != nil {
 		stats, err := s.m.pg.SkillStats()
@@ -1027,28 +1017,20 @@ func (s *Server) fsListSkills(w http.ResponseWriter, r *http.Request) {
 			statBySkill[st.Skill] = st
 		}
 	}
-	nodes := []skillFileNode{}
-	for _, e := range entries {
-		if !e.IsDir() {
-			continue
+	nodes := make([]skillFileNode, 0, len(fsEntries))
+	for _, ent := range fsEntries {
+		node := skillFileNode{
+			Name:          ent.Name,
+			Description:   ent.Description,
+			License:       ent.License,
+			Compatibility: ent.Compatibility,
+			MCPs:          ent.MCPs,
+			Tags:          ent.Tags,
+			Files:         ent.Files,
+			Agents:        []string{},
 		}
-		dirName := e.Name()
-		node := skillFileNode{Name: dirName, Agents: []string{}}
-		if st, ok := statBySkill[dirName]; ok {
+		if st, ok := statBySkill[ent.Name]; ok {
 			node.Calls, node.Tasks, node.Agents, node.LastUsed = st.Calls, st.Tasks, st.Agents, st.LastUsed
-		}
-		if meta, ok := metaByDir[dirName]; ok {
-			node.Description = meta.Description
-			node.License = meta.License
-			node.Compatibility = meta.Compatibility
-			node.MCPs = meta.MCPs
-		}
-		if tags, ok := tagsByDir[dirName]; ok {
-			node.Tags = tags
-		}
-		node.Files, _ = walkSkillFiles(filepath.Join(s.skillDir, dirName))
-		if node.Files == nil {
-			node.Files = []string{}
 		}
 		nodes = append(nodes, node)
 	}
@@ -1164,6 +1146,7 @@ func (s *Server) fsCreateSkill(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	s.invalidateSkillCache()
 	writeJSON(w, 201, map[string]any{"name": body.Name})
 }
 
@@ -1203,6 +1186,7 @@ func (s *Server) fsUpdateSkillMeta(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	s.invalidateSkillCache()
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -1483,6 +1467,7 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
 	if backup != "" {
 		_ = os.RemoveAll(backup)
 	}
+	s.invalidateSkillCache()
 	writeJSON(w, 201, map[string]any{"name": name, "files": entries})
 }
 
@@ -1515,6 +1500,7 @@ func (s *Server) fsDeleteSkill(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	s.invalidateSkillCache()
 	writeJSON(w, 200, map[string]any{"deleted": name})
 }
 
@@ -1694,6 +1680,7 @@ func (s *Server) fsWriteFile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	s.invalidateSkillCache()
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -1724,6 +1711,7 @@ func (s *Server) fsCreateDir(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	s.invalidateSkillCache()
 	writeJSON(w, 201, map[string]any{"dir": dir})
 }
 
@@ -1747,6 +1735,7 @@ func (s *Server) fsDeletePath(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	s.invalidateSkillCache()
 	writeJSON(w, 200, map[string]any{"deleted": file})
 }
 

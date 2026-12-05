@@ -187,6 +187,17 @@ func (t *Task) lifecycleSnapshot() taskLifecycleState {
 	return t.lifecycleSnapshotLocked()
 }
 
+// pinnedAtSnapshot 只读取置顶时间，不做切片拷贝——List 排序只需要这一个字段，
+// 用完整的 lifecycleSnapshot 会为每个任务多分配两个切片和一个指针。
+func (t *Task) pinnedAtSnapshot() int64 {
+	if t == nil {
+		return 0
+	}
+	t.lifecycleMu.RLock()
+	defer t.lifecycleMu.RUnlock()
+	return t.PinnedAt
+}
+
 func (t *Task) lifecycleSnapshotLocked() taskLifecycleState {
 	return taskLifecycleState{
 		Name:          t.Name,
@@ -2738,27 +2749,49 @@ func (m *Manager) ResolveTask(id string) *Task {
 
 func (m *Manager) List() []*Task {
 	m.mu.RLock()
-	defer m.mu.RUnlock()
 	out := make([]*Task, 0, len(m.tasks))
 	for _, t := range m.tasks {
 		out = append(out, t)
 	}
+	m.mu.RUnlock()
 	// 置顶任务优先，组内按置顶时间倒序；普通任务按 id 倒序。m.tasks 是 map，
 	// 每次轮询都必须重排，id 则为同刻创建任务提供稳定且唯一的兜底顺序。
-	sort.Slice(out, func(i, j int) bool {
-		iState := out[i].lifecycleSnapshot()
-		jState := out[j].lifecycleSnapshot()
-		if (iState.PinnedAt > 0) != (jState.PinnedAt > 0) {
-			return iState.PinnedAt > 0
+	//
+	// 排序键在这里预取一次：原实现把 lifecycleSnapshot()（每次 RLock + 两处
+	// 切片拷贝 + 一次指针克隆）和 strconv.ParseInt 放在比较函数里，200 个任务
+	// 约 1500 次比较 → 3000 次加锁 + 上万次分配，纯属白做。预取后比较只读
+	// 局部数组。
+	keys := make([]taskOrderKey, len(out))
+	for i, t := range out {
+		keys[i] = taskOrderKey{task: t, pinnedAt: t.pinnedAtSnapshot(), id: taskIDValue(t.ID)}
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if (keys[i].pinnedAt > 0) != (keys[j].pinnedAt > 0) {
+			return keys[i].pinnedAt > 0
 		}
-		if iState.PinnedAt != jState.PinnedAt {
-			return iState.PinnedAt > jState.PinnedAt
+		if keys[i].pinnedAt != keys[j].pinnedAt {
+			return keys[i].pinnedAt > keys[j].pinnedAt
 		}
-		ai, _ := strconv.ParseInt(out[i].ID, 10, 64)
-		aj, _ := strconv.ParseInt(out[j].ID, 10, 64)
-		return ai > aj
+		return keys[i].id > keys[j].id
 	})
+	for i := range keys {
+		out[i] = keys[i].task
+	}
 	return out
+}
+
+// taskOrderKey 是 List 排序用的预取键。
+type taskOrderKey struct {
+	task     *Task
+	pinnedAt int64
+	id       int64
+}
+
+// taskIDValue 把任务 ID 解析为数字；非数字 ID 视为 0（与原先比较函数里的
+// `ai, _ := strconv.ParseInt(...)` 行为一致）。
+func taskIDValue(id string) int64 {
+	v, _ := strconv.ParseInt(id, 10, 64)
+	return v
 }
 
 // Notify signals that the asset/exploration graph changed (debounced consumer
