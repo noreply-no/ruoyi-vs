@@ -11,11 +11,12 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
-	"github.com/noreply-no/ruoyi8/config"
 	"github.com/jackc/pgx/v5/pgconn"
 	_ "github.com/jackc/pgx/v5/stdlib" // pgx database/sql driver ("pgx")
+	"github.com/noreply-no/ruoyi8/config"
 )
 
 //go:embed schema.sql
@@ -96,7 +97,12 @@ func DSN() (dsn, source string, err error) {
 
 // DB wraps the shared *sql.DB. PG handles its own connection pool + concurrency
 // (MVCC), so unlike the old SQLite store there is no process-wide write mutex.
-type DB struct{ *sql.DB }
+type DB struct {
+	*sql.DB
+	// agentCache 缓存 GetAgentByKey 的结果；sync.Map 零值可用，OpenReadOnly 下
+	// 不主动写也没问题（读路径在 miss 时查库并回填）。
+	agentCache sync.Map
+}
 
 // ensureDatabase connects to the postgres system database and creates the target
 // database if it does not exist. dsn must be a postgres:// URL.
@@ -153,7 +159,7 @@ func Open(dsn string) (*DB, error) {
 		sqlDB.Close()
 		return nil, fmt.Errorf("ping postgres (%s): %w", config.Redact(dsn), err)
 	}
-	d := &DB{sqlDB}
+	d := &DB{DB: sqlDB}
 	// pgx runs multi-statement Exec via the simple protocol when there are no args.
 	// Keep the dedicated lock connection checked out until both DDL and seeding
 	// finish so concurrent application instances cannot initialize out of order.
@@ -188,7 +194,7 @@ func OpenReadOnly(dsn string) (*DB, error) {
 		sqlDB.Close()
 		return nil, fmt.Errorf("ping postgres (%s): %w", config.Redact(dsn), err)
 	}
-	return &DB{sqlDB}, nil
+	return &DB{DB: sqlDB}, nil
 }
 
 // builtinAgent describes one of the fixed agents and its prompt-variable catalog.

@@ -653,14 +653,20 @@ func (d *DB) ListAgents() ([]*Agent, error) {
 }
 
 func (d *DB) GetAgentByKey(key string) (*Agent, error) {
+	// 热路径：鉴权/装配/路由每次都按 key 取 agent，命中缓存时省掉一次 PG 往返。
+	if a, ok := d.cachedAgentGet(key); ok {
+		return a, nil
+	}
 	a, err := scanAgent(d.QueryRow(`SELECT `+agentCols+` FROM agents WHERE key=$1`, key))
 	if err == sql.ErrNoRows {
+		d.cachedAgentPut(key, nil) // 缓存"不存在"，避免对无效 key 反复打库
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	return a, nil
+	d.cachedAgentPut(key, a)
+	return cloneAgent(a), nil
 }
 
 // AgentBindingCounts returns per-agent binding counts in a few grouped queries
@@ -721,13 +727,17 @@ RETURNING `+agentCols, key, name, description))
 	if err != nil {
 		return nil, err
 	}
-	return a, nil
+	d.invalidateAgentCache(key)
+	return cloneAgent(a), nil
 }
 
 // UpdateAgentMeta updates a custom agent's display name + description. Built-in
 // agents are left untouched (guarded by the caller / the builtin flag).
 func (d *DB) UpdateAgentMeta(key, name, description string) error {
 	_, err := d.Exec(`UPDATE agents SET name=$2, description=NULLIF($3,'') WHERE key=$1 AND builtin=false`, key, name, description)
+	if err == nil {
+		d.invalidateAgentCache(key)
+	}
 	return err
 }
 
@@ -736,6 +746,9 @@ func (d *DB) UpdateAgentMeta(key, name, description string) error {
 // via FK; tools.agents bindings for the key are cleaned by the caller.
 func (d *DB) DeleteAgent(key string) error {
 	_, err := d.Exec(`DELETE FROM agents WHERE key=$1 AND builtin=false`, key)
+	if err == nil {
+		d.invalidateAgentCache(key)
+	}
 	return err
 }
 
@@ -745,6 +758,9 @@ func (d *DB) SetAgentMaxTurns(key string, maxTurns int) error {
 		maxTurns = 0
 	}
 	_, err := d.Exec(`UPDATE agents SET max_turns=$1 WHERE key=$2`, maxTurns, key)
+	if err == nil {
+		d.invalidateAgentCache(key)
+	}
 	return err
 }
 
@@ -774,7 +790,11 @@ func (d *DB) SetAgentLLMProfile(key string, id *int64) error {
 	if _, err := tx.Exec(`UPDATE agents SET llm_profile_id=$1 WHERE id=$2`, id, agentID); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	d.invalidateAgentCache(key)
+	return nil
 }
 
 // lockLLMProfileForReference makes the profile side of the shared lock-order
@@ -797,6 +817,9 @@ func lockLLMProfileForReference(tx *sql.Tx, profileID *int64) error {
 // the global web-search master switch + backend/key config).
 func (d *DB) SetAgentWebSearch(key string, on bool) error {
 	_, err := d.Exec(`UPDATE agents SET web_search=$1 WHERE key=$2`, on, key)
+	if err == nil {
+		d.invalidateAgentCache(key)
+	}
 	return err
 }
 
@@ -804,6 +827,9 @@ func (d *DB) SetAgentWebSearch(key string, on bool) error {
 // (持久 PTY 会话) tool family + Bash 提示词联动(见 docs/交互式shell设计.md §14.2).
 func (d *DB) SetAgentInteractiveShell(key string, on bool) error {
 	_, err := d.Exec(`UPDATE agents SET interactive_shell=$1 WHERE key=$2`, on, key)
+	if err == nil {
+		d.invalidateAgentCache(key)
+	}
 	return err
 }
 
@@ -813,6 +839,9 @@ func (d *DB) SetAgentInteractiveShell(key string, on bool) error {
 // work to a task instead of doing it in-process. Enforced in server ToolResolve.
 func (d *DB) SetAgentLocalExec(key string, on bool) error {
 	_, err := d.Exec(`UPDATE agents SET local_exec=$1 WHERE key=$2`, on, key)
+	if err == nil {
+		d.invalidateAgentCache(key)
+	}
 	return err
 }
 
@@ -820,6 +849,9 @@ func (d *DB) SetAgentLocalExec(key string, on bool) error {
 // means "use the code built-in default" — resolved at runtime by resolveWrapup.
 func (d *DB) SetAgentWrapupPrompt(key, prompt string) error {
 	_, err := d.Exec(`UPDATE agents SET wrapup_prompt=$1 WHERE key=$2`, prompt, key)
+	if err == nil {
+		d.invalidateAgentCache(key)
+	}
 	return err
 }
 
@@ -827,6 +859,9 @@ func (d *DB) SetAgentWrapupPrompt(key, prompt string) error {
 // the code built-in default" — resolved at runtime by resolveWrapupTurns.
 func (d *DB) SetAgentWrapupMaxTurns(key string, n int) error {
 	_, err := d.Exec(`UPDATE agents SET wrapup_max_turns=$1 WHERE key=$2`, n, key)
+	if err == nil {
+		d.invalidateAgentCache(key)
+	}
 	return err
 }
 
@@ -835,6 +870,9 @@ func (d *DB) SetAgentWrapupMaxTurns(key string, n int) error {
 // (0 = default). Resolved at runtime by resolveTaskTimeoutWrapup / …Turns.
 func (d *DB) SetAgentTaskTimeoutWrapup(key, prompt string, maxTurns int) error {
 	_, err := d.Exec(`UPDATE agents SET task_timeout_wrapup_prompt=$1, task_timeout_wrapup_max_turns=$2 WHERE key=$3`, prompt, maxTurns, key)
+	if err == nil {
+		d.invalidateAgentCache(key)
+	}
 	return err
 }
 
@@ -844,6 +882,9 @@ func (d *DB) SetAgentRunSeconds(key string, runSecs int) error {
 		runSecs = 0
 	}
 	_, err := d.Exec(`UPDATE agents SET run_seconds=$1 WHERE key=$2`, runSecs, key)
+	if err == nil {
+		d.invalidateAgentCache(key)
+	}
 	return err
 }
 
@@ -866,6 +907,9 @@ func (d *DB) SetAgentTriggerBehavior(key, runMode, mergeMode string, maxParallel
 	}
 	_, err := d.Exec(`UPDATE agents SET trigger_run_mode=$1, trigger_merge_mode=$2, trigger_max_parallel=$3 WHERE key=$4`,
 		runMode, mergeMode, maxParallel, key)
+	if err == nil {
+		d.invalidateAgentCache(key)
+	}
 	return err
 }
 

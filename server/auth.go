@@ -295,6 +295,27 @@ func verifyJWT(tokenStr string, key []byte) bool {
 	return err == nil
 }
 
+// parseJWTClaims 校验签名/过期并一次取出 iat/jti，供 requireAuth 使用。
+// 等价于 verifyJWT + parseTokenClaims 的两次调用，但只解析一次 JWT——鉴权
+// 是每请求必经路径，省掉的那次 HMAC + JSON 解析在高并发下是可观的热路径开销。
+// ok 与 verifyJWT 完全一致（err == nil）；iat/jti 与 parseTokenClaims 一致：
+// claims 不是 MapClaims 或字段缺失/类型不符时保持零值，吊销检查据此 fail-closed。
+func parseJWTClaims(tokenStr string, key []byte) (iat int64, jti string, ok bool) {
+	t, err := parseJWT(tokenStr, key)
+	if err != nil {
+		return 0, "", false
+	}
+	cl, isMap := t.Claims.(jwt.MapClaims)
+	if !isMap {
+		return 0, "", true // 签名有效但没有可读取的 claims,与 parseTokenClaims 返回 ok=false 但调用方忽略一致
+	}
+	if f, isF := cl["iat"].(float64); isF {
+		iat = int64(f)
+	}
+	jti, _ = cl["jti"].(string)
+	return iat, jti, true
+}
+
 // sseQueryTokenPaths 是唯一接受 ?token= 查询参数的端点白名单：浏览器 EventSource
 // 无法带 Authorization 头,这些 URL 直连的 SSE 流端点历史上靠 query token 认证。
 // 其余任何路径不再从 query 取 token（N1 收敛）——token 会进访问日志/X-Forwarded 头/
@@ -349,12 +370,14 @@ func (s *Server) requireAuth(h http.Handler) http.Handler {
 			return
 		}
 		key := s.currentJWTKey()
-		if !verifyJWT(tok, key) {
+		// 一次解析同时完成签名/过期校验与 iat/jti 提取（原实现调用 verifyJWT +
+		// parseTokenClaims 各解析一遍，鉴权热路径上白白多做一次 HMAC + JSON）。
+		iat, jti, ok := parseJWTClaims(tok, key)
+		if !ok {
 			writeErr(w, 401, "token 无效或已过期")
 			return
 		}
 		// 审计 B1：签名/过期之外再查会话吊销（哨兵 iat / jti 集合，内存缓存）。
-		iat, jti, _ := parseTokenClaims(tok, key)
 		if s.revocations().revoked(jti, iat) {
 			writeErr(w, 401, "会话已被吊销，请重新登录")
 			return
