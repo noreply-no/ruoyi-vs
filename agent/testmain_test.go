@@ -5,14 +5,19 @@ import (
 	"os"
 	"testing"
 
-	"github.com/noreply-no/ruoyi8/db"
 	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/noreply-no/ruoyi8/db"
 )
 
 // TestMain acquires a PostgreSQL advisory lock (7337741002) for the entire
 // agent test suite so cross-package DELETE cleanup races with db/server
 // packages are avoided when running `go test ./...`.
 func TestMain(m *testing.M) {
+	// 破甲默认开启会给系统提示追加强化段，改变本包提示词基线测试的字节断言。
+	// 进程级先关闭，保证既有测试逐字不变；需要验证破甲的测试用 t.Setenv 单独打开。
+	_ = os.Setenv("RUOYI_PURGE", "0")
+	// 巴别语默认开启会给提示词追加协议段，同样关闭以保持基线逐字不变。
+	_ = os.Setenv("RUOYI_BABELTELE", "0")
 	dsn, _, err := db.DSN()
 	if err != nil {
 		os.Exit(m.Run())

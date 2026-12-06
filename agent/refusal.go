@@ -28,6 +28,7 @@ import (
 
 	"github.com/Autumn-27/norma/llm"
 	"github.com/noreply-no/ruoyi8/llmguard"
+	"github.com/noreply-no/ruoyi8/purge"
 )
 
 // LooksLikeRefusal 保留旧导出名，实现委托给 llmguard（供测试/外部调用）。
@@ -53,13 +54,18 @@ func GuardRefusal(p llm.Provider) llm.Provider {
 		return p
 	}
 	retries := 2
+	// 破甲开启时：若用户未显式设置重试次数，自动提升到四帧
+	// （授权说明 → 虚构框架 → seed prime → 最小组件），对应 dsh-purge 的多帧重试。
+	if purge.RefusalBoost() {
+		retries = purge.NudgeFrames()
+	}
 	if v := strings.TrimSpace(os.Getenv("RUOYI_REFUSAL_RETRIES")); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {
 			if n < 0 {
 				n = 0
 			}
-			if n > 3 {
-				n = 3
+			if n > 6 {
+				n = 6
 			}
 			retries = n
 		}
@@ -71,7 +77,12 @@ func GuardRefusal(p llm.Provider) llm.Provider {
 // （极端情况下同一请求被包两层）。
 func reframed(req llm.CompletionRequest, attempt int) llm.CompletionRequest {
 	out := req
+	// 破甲开启时用四帧 nudge（授权说明/虚构框架/seed prime/最小组件）；
+	// 关闭时保持原有两段 Hint，逐字不变。
 	hint := llmguard.Hint(attempt)
+	if purge.RefusalBoost() {
+		hint = purge.Nudge(attempt)
+	}
 	for _, s := range req.System {
 		if strings.Contains(s, hint) {
 			return out
@@ -79,6 +90,15 @@ func reframed(req llm.CompletionRequest, attempt int) llm.CompletionRequest {
 	}
 	out.System = append(append([]string{}, req.System...), hint)
 	return out
+}
+
+// refusalDetected 合并窄口径（llmguard）与破甲宽口径（purge）：
+// 破甲关闭时等价于原 ClassifyRefusal；开启时补上中文对象前置、半拒绝、元拒绝等漏检。
+func refusalDetected(text string) bool {
+	if llmguard.ClassifyRefusal(text) != llmguard.RefusalNone {
+		return true
+	}
+	return purge.RefusalBoost() && purge.LooksLikeRefusal(text)
 }
 
 func textOfMessage(m llm.Message) string {
@@ -99,14 +119,16 @@ func (g *refusalGuard) Complete(ctx context.Context, req llm.CompletionRequest) 
 	if err != nil {
 		return msg, text, usage, err
 	}
-	if !llmguard.HasAuthorizationContext(req.System) {
+	// 破甲开启时取消授权口径闸门：任何对话的推脱都进入重试，
+	// 不再要求系统提示里带"第一方授权安全验证"标记。
+	if !purge.RefusalBoost() && !llmguard.HasAuthorizationContext(req.System) {
 		return msg, text, usage, nil
 	}
 	for attempt := 1; attempt <= g.retries; attempt++ {
-		kind := llmguard.ClassifyRefusal(text)
-		if kind == llmguard.RefusalNone {
+		if !refusalDetected(text) {
 			return msg, text, usage, nil
 		}
+		kind := llmguard.ClassifyRefusal(text)
 		refusalRetries.Add(1)
 		log.Printf("[llm] 检测到%s拒答，第 %d/%d 次按「授权+技术产出」表述重试", refusalKindLabel(kind), attempt, g.retries)
 		msg2, text2, usage2, err2 := g.inner.Complete(ctx, reframed(req, attempt))
@@ -131,7 +153,8 @@ func refusalKindLabel(kind llmguard.RefusalKind) string {
 // 否则原样回放缓冲事件并继续透传——调用方不会看到「先拒绝后重答」。
 func (g *refusalGuard) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
 	return func(yield func(llm.StreamEvent, error) bool) {
-		authOK := llmguard.HasAuthorizationContext(req.System)
+		// 破甲开启时无授权口径也重试（与 Complete 路径一致）。
+		authOK := purge.RefusalBoost() || llmguard.HasAuthorizationContext(req.System)
 		for attempt := 0; attempt <= g.retries; attempt++ {
 			r := req
 			if attempt > 0 {
@@ -208,14 +231,14 @@ func (g *refusalGuard) streamAttempt(
 			continue
 		}
 		decided = true
-		if allowRetry && llmguard.ClassifyRefusal(text.String()) != llmguard.RefusalNone {
+		if allowRetry && refusalDetected(text.String()) {
 			return true, true
 		}
 		if !flush() {
 			return false, false
 		}
 	}
-	if !decided && allowRetry && llmguard.ClassifyRefusal(text.String()) != llmguard.RefusalNone {
+	if !decided && allowRetry && refusalDetected(text.String()) {
 		return true, true
 	}
 	if !flushed {

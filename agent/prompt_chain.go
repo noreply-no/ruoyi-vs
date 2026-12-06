@@ -3,7 +3,9 @@ package agent
 import (
 	"strings"
 
+	"github.com/noreply-no/ruoyi8/babeltele"
 	"github.com/noreply-no/ruoyi8/hosttools"
+	"github.com/noreply-no/ruoyi8/purge"
 )
 
 // PromptSegment is one ordered piece of a system prompt, exposed for the
@@ -127,6 +129,29 @@ func PreviewVarsFor(agentKey string) any {
 // Runtime-only tails (constraints, Program Profile, task auth, intent, facts,
 // lessons, autopilot, launch instruction) are represented separately by callers.
 func StaticTailSegments(agentKey string, o TailOptions) []PromptSegment {
+	segs := staticTailSegmentsBase(agentKey, o)
+	// 破甲强化段（dsh-purge boost.js 原理）：作为代码内置尾段追加，放在所有
+	// 硬尾巴之后。开关关闭时 BoostSection() 返回空串，运行时字节逐字不变。
+	if boost := purge.BoostSection(); boost != "" {
+		segs = append(segs, PromptSegment{
+			Key: "purge_boost", Title: "破甲强化段", Source: "code",
+			Present: true, Available: true, Text: boost,
+		})
+	}
+	// 巴别语（BT-Spec v1.0）：所有对话与任务流程默认用高密度语义协议思考与传递，
+	// 报告撰写(reporter)与漏洞详情/复测(retester)由 babeltele.Section 内部排除，
+	// 保持人类可读自然语言供客户验收与人工审阅。
+	if bt := babeltele.Section(agentKey); bt != "" {
+		segs = append(segs, PromptSegment{
+			Key: "babeltele", Title: "巴别语协议", Source: "code",
+			Present: true, Available: true, Text: bt,
+		})
+	}
+	return segs
+}
+
+// staticTailSegmentsBase 是原有的静态尾巴表，原样保留。
+func staticTailSegmentsBase(agentKey string, o TailOptions) []PromptSegment {
 	workDir := o.WorkDir
 	if workDir == "" {
 		workDir = "<任务工作目录>"
