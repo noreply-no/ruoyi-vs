@@ -1,0 +1,12 @@
+# Cloudflare Pages 响应头规则（构建时随 public/ 一起复制进产物根目录）。
+#
+# 目的：Next 的 /_next/static/* 是内容哈希命名的，文件内容变则文件名变，因此可以
+# 安全地长期强缓存。默认 Pages 给的是 max-age=0, must-revalidate，意味着每次导航
+# 都要为几十个 chunk 重新发条件请求——在低速/抖动链路上，只要有一个 chunk 卡住，
+# 客户端水合就完不成，页面会停在加载态（表现为「卡在正在进入工作台…」）。
+# 改成 immutable 后，第二次起直接从磁盘缓存读取，导航不再依赖网络。
+#
+# HTML 保持 Pages 默认（max-age=0, must-revalidate），否则新版本上线后用户会拿着
+# 旧 HTML 去请求已删除的旧 chunk。
+/_next/static/*
+  Cache-Control: public, max-age=31536000, immutable
