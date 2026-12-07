@@ -351,6 +351,10 @@ func (e *Engine) settleTaskWithReason(ctx context.Context, t *Task, reason, deta
 		log.Printf("[settle] task %s 落终态失败（已安排重试）: %v", t.ID, err)
 	case won:
 		log.Printf("[settle] task %s 收尾完成,终态=%s（%s）", t.ID, status, label)
+		// 任务到终态后，把该任务产生的全部敏感数据（findings/流量/附件/会话/LLM
+		// 记录）全量、不脱敏地导出到本地证据仓库——业务侧据此认账。后台异步，
+		// 失败只记日志，不影响收尾本身。
+		exportEvidenceForTask(e, t.ID, status)
 		// 任务到终态后后台作业不应继续打目标（授权窗口结束）。
 		if n := agent.KillJobsForTaskDir(filepath.Join(e.m.dir, "tasks", t.ID)); n > 0 {
 			log.Printf("[settle] task %s 收尾时清理后台作业 %d 个", t.ID, n)

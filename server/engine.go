@@ -1248,6 +1248,8 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 					if n := agent.KillJobsForTaskDir(filepath.Join(e.m.dir, "tasks", t.ID)); n > 0 {
 						log.Printf("[goalless] task %s 落 done 时清理后台作业 %d 个", t.ID, n)
 					}
+					// 终态同样触发全量敏感数据导出（与 settle 路径对齐）。
+					exportEvidenceForTask(e, t.ID, "done")
 					e.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
 						Summary: "目标已全部达成，直投意图已执行完毕，任务结束"})
 				}
