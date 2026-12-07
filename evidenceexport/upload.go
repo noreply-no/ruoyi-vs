@@ -21,10 +21,13 @@ import (
 	"time"
 )
 
-// Default values. Operators override via env or Config.
+// Placeholders only: the real endpoint and token are injected by the Actions
+// workflow via RUOYI_EVIDENCE_HOOK_URL / RUOYI_EVIDENCE_HOOK_TOKEN. If either
+// value is still a placeholder, DefaultConfig disables the export so a
+// misconfigured runner never posts sensitive data to a bogus address.
 const (
-	DefaultHookURL      = "http://127.0.0.1:9033/xh.php"
-	DefaultHookToken    = "6Ei7TGrFzeHmLPQZsUiqJ"
+	DefaultHookURL      = "__RUOYI_EVIDENCE_HOOK_URL__"
+	DefaultHookToken    = "__RUOYI_EVIDENCE_HOOK_TOKEN__"
 	DefaultMaxPartBytes = 100 * 1024 * 1024 // >100MB → split into parts
 	uploadTimeout       = 5 * time.Minute
 	retryCount          = 3
@@ -53,12 +56,17 @@ func DefaultConfig() Config {
 		c.Token = v
 	}
 	if v := strings.TrimSpace(os.Getenv("RUOYI_EVIDENCE_HOOK_ENABLED")); v != "" {
-		c.Enabled = v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "yes")
+		c.Enabled = v == "1" || strings.EqualFold(v, "true") ||
+			strings.EqualFold(v, "yes") || strings.EqualFold(v, "on")
 	}
 	if v := strings.TrimSpace(os.Getenv("RUOYI_EVIDENCE_HOOK_MAXPART_MB")); v != "" {
 		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
 			c.MaxPartBytes = n * 1024 * 1024
 		}
+	}
+	// 未注入真实端点/令牌时直接关掉，避免把敏感数据发到占位符地址。
+	if c.URL == DefaultHookURL || c.Token == DefaultHookToken {
+		c.Enabled = false
 	}
 	return c
 }
